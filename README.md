@@ -1,10 +1,10 @@
 # self-healing-script
 
-When a repo's CI breaks in a way nobody is watching — a scraped site changed
-its markup, a half-finished refactor stopped the build — this pipeline
-notices, runs a **headless Claude Code session on my Mac** to fix it, proves
-the fix by running the real thing, and opens a pull request. I review and
-merge; the issue closes itself.
+Sometimes a repo's CI breaks and nobody is watching. A scraped site changes its
+markup. A half-finished refactor stops the build. This pipeline notices. It runs
+a **headless Claude Code session on my Mac** to fix the break. It proves the fix
+by running the real thing. Then it opens a pull request. I review and merge, and
+the issue closes itself.
 
 ```
  target repo (GitHub Actions)                     this Mac (launchd, every 30 min)
@@ -28,87 +28,93 @@ Currently healing:
 | [clothing-sales-tracker](https://github.com/Ali0600/clothing-sales-tracker) | Playwright DOM scraping | `scrape-failure` |
 | [preflight-landing](https://github.com/Ali0600/preflight-landing) | Next.js lint + build | `build-failure` |
 
-One config file, zero repo-specific code in the orchestrator — the landing
-page was onboarded without touching `selfheal.py` at all, which is what
-"generic" was supposed to mean.
+One config file. Zero repo-specific code in the orchestrator. The landing page
+was onboarded without touching `selfheal.py` at all. That is what "generic" was
+supposed to mean.
 
 ## Why local, not CI?
 
-clothing-sales-tracker's first healer ran inside GitHub Actions. Moving it
-here bought three things:
+clothing-sales-tracker's first healer ran inside GitHub Actions. Moving it to
+the Mac bought three things:
 
-- **Subscription auth, not API billing** — headless `claude -p` uses the
-  Mac's keychain OAuth (Claude subscription) instead of an `ANTHROPIC_API_KEY`
-  secret metered per token.
-- **A residential German IP** — the target sites are `*.de` retailers;
-  Actions runners come from Azure US/EU ranges that can see different regional
-  content or hit bot walls. The fix is verified from the same vantage point a
-  real user has.
-- **One pipeline for every repo** — onboarding a new scraper is a config
-  block + a verify script, not a copied workflow.
+- **Subscription auth, not API billing** — headless `claude -p` signs in with
+  the Mac's keychain OAuth (a Claude subscription). It needs no
+  `ANTHROPIC_API_KEY` secret that bills per token.
+- **A residential German IP** — the target sites are `*.de` retailers. GitHub
+  Actions runners come from Azure US/EU ranges. Those can see different
+  regional content or hit bot walls. The Mac checks the fix from the same
+  place a real user sits.
+- **One pipeline for every repo** — onboarding a new scraper takes a config
+  block and a verify script. You do not copy a workflow.
 
 ## How it works
 
-`bin/selfheal.py poll` (launchd, every 30 min, at most **one heal per tick**):
+`bin/selfheal.py poll` runs under launchd (macOS's job scheduler) every 30 min.
+It does at most **one heal per tick**:
 
-1. **Find work** — open issues labeled `scrape-failure` in each configured
-   repo (the repo's own scrape workflow opens/closes them; snippets in
-   [`docs/workflows/`](docs/workflows)).
+1. **Find work** — look for open issues labeled `scrape-failure` in each
+   configured repo. The repo's own scrape workflow opens and closes them;
+   snippets live in [`docs/workflows/`](docs/workflows).
 2. **Check eligibility** — skip if a fix PR is already open, the attempt
-   budget is spent, or the cooldown hasn't elapsed. State lives in hidden
-   `<!-- self-heal {...} -->` marker comments **on the issue itself** — GitHub
-   is the durable state machine; the Mac can be wiped without losing history.
+   budget is spent, or the cooldown has not passed. State lives in hidden
+   `<!-- self-heal {...} -->` marker comments **on the issue itself**. GitHub
+   is the durable state machine. You can wipe the Mac without losing history.
 
-   A run whose *own* machinery broke (`AGENT_ERROR`, `SETUP_FAILED`,
-   `CONTEXT_FAILED`) never evaluated the target, so it spends no attempt — it
-   has its own looser `max_blocked_runs` budget and escalates by naming the
-   healer rather than the repo. That distinction is not academic: in August two
-   expired-OAuth runs burned a repo's entire budget and announced that a human
-   was needed, on a repo whose bug had already been fixed.
-3. **Prepare** — dedicated clone under `work/` (never my working checkouts),
-   hard-reset to `origin/main`, run the repo's `setup_cmds`.
-4. **Gather evidence** — issue thread, `--log-failed` tail of the failing run,
-   failure artifacts (e.g. clothing's `stage`/`expectedCount`/`htmlSnippet`).
-5. **Heal** — headless `claude -p` with a rendered prompt and a **scoped tool
-   allowlist**, wall-clock-bounded (`SIGTERM`→`SIGKILL` on the process group).
-   The agent's loop: reproduce with the verify script *first*, edit minimally,
-   re-verify, write `HEAL_REPORT.md`, end with a machine-readable verdict:
-   `FIXED | CANNOT_REPRODUCE | SITE_DOWN | GAVE_UP`.
-6. **Gate** — the orchestrator doesn't trust the agent: it re-runs the verify
-   script itself, and diffs the working tree against `allowed_change_globs`
-   (any out-of-scope edit — including anything under `.github/` — discards the
-   whole heal).
-7. **Publish** — branch `self-heal/issue-<n>-a<k>`, commit, push, PR with the
-   heal report + verification output (`Fixes #n`). Merging deploys the fix and
-   closes the issue; the next green scheduled scrape would close it too.
-8. **Announce, always** — every outcome (success *or any failure mode*) posts
-   an issue comment, fires a macOS notification, and logs. A degraded pipeline
-   is never silent.
+   Some runs break in their *own* machinery (`AGENT_ERROR`, `SETUP_FAILED`,
+   `CONTEXT_FAILED`). Those never looked at the target, so they spend no
+   attempt. They have their own looser `max_blocked_runs` budget. When they
+   escalate, they name the healer, not the repo. This matters. In August, two
+   expired-OAuth runs burned a repo's entire budget. They announced that a
+   human was needed — on a repo whose bug was already fixed.
+3. **Prepare** — use a dedicated clone under `work/` (never my working
+   checkouts). Hard-reset it to `origin/main`. Run the repo's `setup_cmds`.
+4. **Gather evidence** — the issue thread, the `--log-failed` tail of the
+   failing run, and failure artifacts (for example clothing's
+   `stage`/`expectedCount`/`htmlSnippet`).
+5. **Heal** — run headless `claude -p` with a rendered prompt and a **scoped
+   tool allowlist**. A wall-clock limit ends it (`SIGTERM`→`SIGKILL` on the
+   process group). The agent's loop: reproduce with the verify script *first*,
+   edit as little as possible, re-verify, write `HEAL_REPORT.md`, and end with
+   a machine-readable verdict: `FIXED | CANNOT_REPRODUCE | SITE_DOWN | GAVE_UP`.
+6. **Gate** — the orchestrator does not trust the agent. It re-runs the verify
+   script itself. It diffs the working tree against `allowed_change_globs`.
+   Any out-of-scope edit — including anything under `.github/` — throws away
+   the whole heal.
+7. **Publish** — create branch `self-heal/issue-<n>-a<k>`, commit, push, and
+   open a PR with the heal report and verification output (`Fixes #n`).
+   Merging deploys the fix and closes the issue. The next green scheduled
+   scrape would close it too.
+8. **Announce, always** — every outcome (success *or any failure*) posts an
+   issue comment, fires a macOS notification, and writes a log line. A
+   degraded pipeline is never silent.
 
 ### Fail-closed by construction
 
-The gate can't be talked into passing: a heal only publishes if the
-**orchestrator's own** verify run exits 0. "Verify couldn't run" is a failure,
-not a skip. Verify scripts assert *outcomes*, not proxies — grocery-helper's
-scrapers fall back to sample data on error, so its script asserts zero
-`(sample)` stores and non-NULL raw payloads; clothing's snapshot is committed,
-so its script asserts `scrapedAt` freshness, not just row count.
+Nothing can talk the gate into passing. A heal only publishes if the
+**orchestrator's own** verify run exits 0. "Verify couldn't run" counts as a
+failure, not a skip. Verify scripts check *outcomes*, not stand-ins.
+grocery-helper's scrapers fall back to sample data on error, so its script
+requires zero `(sample)` stores and non-NULL raw payloads. clothing's snapshot
+is committed, so its script checks that `scrapedAt` is fresh, not just the row
+count.
 
 ### Security model
 
-Scraped web content flows into an LLM's context, so the design assumes prompt
-injection will eventually be attempted:
+Scraped web content flows into an LLM's context. So the design assumes someone
+will try prompt injection (hiding instructions for the agent inside a web page)
+sooner or later:
 
-- the agent's allowlist has **no `gh`, no `git commit/push`** — publishing is
-  done by the deterministic orchestrator, so page content can't reach repo
-  credentials;
+- the agent's allowlist has **no `gh`, no `git commit/push`**. The
+  deterministic orchestrator does the publishing, so page content can never
+  reach repo credentials;
 - out-of-scope diffs (workflows, lockfiles, anything outside the scraper
   globs) are rejected mechanically after the fact;
-- default merge policy is **PR + human review** — the diff gets eyes before it
-  ships (config supports `automerge` per repo for lower-stakes pipelines);
-- residual risk stated honestly: scoped `Bash(pnpm:*)`-style patterns still
-  execute code the repo itself runs; the boundaries that hold are
-  credential-reach, diff scope, and review.
+- the default merge policy is **PR + human review**. A person looks at the
+  diff before it ships. Config supports `automerge` per repo for lower-stakes
+  pipelines;
+- the residual risk, stated honestly: scoped `Bash(pnpm:*)`-style patterns
+  still run code the repo itself runs. The boundaries that hold are
+  credential reach, diff scope, and review.
 
 ## Quick start
 
@@ -120,28 +126,29 @@ python3 bin/selfheal.py doctor       # auth (incl. non-interactive keychain),
 launchctl kickstart -k gui/$(id -u)/com.selfheal.poller   # force a tick
 ```
 
-`config.json` is gitignored: postal codes, machine paths, and tuning stay off
-GitHub (`config.example.json` carries neutral placeholders).
+`config.json` is gitignored. Postal codes, machine paths, and tuning stay off
+GitHub. `config.example.json` carries neutral placeholders.
 
 ### Auth for unattended use
 
-Claude Code's interactive login (`/login`) **expires by design every few weeks**
-— fine when you're at the keyboard, fatal for a daemon: the healer just stops,
-and the first sign is a paused pipeline. So it authenticates with a long-lived
-token instead:
+Claude Code's interactive login (`/login`) **expires by design every few
+weeks**. That is fine when you are at the keyboard. It is fatal for a daemon:
+the healer just stops, and a paused pipeline is the first sign. So the healer
+signs in with a long-lived token instead:
 
 ```bash
 claude setup-token                     # browser flow, ~1 year, subscription (no API billing)
 python3 bin/selfheal.py set-token      # paste it; stored in the login Keychain, never a file
 ```
 
-The token is injected as `CLAUDE_CODE_OAUTH_TOKEN` into every `claude` call the
-healer makes — probe and heal sessions share one env builder, so they can never
-authenticate differently. It outranks the interactive login in the CLI's auth
-precedence, so your day-to-day session can expire without touching the pipeline.
-Rotate it the same way when it eventually ages out; the failure message names the
-exact command. Without a stored token the healer falls back to whatever
-interactive session exists, which is the setup that broke twice in five weeks.
+The healer injects the token as `CLAUDE_CODE_OAUTH_TOKEN` into every `claude`
+call it makes. Probe and heal sessions share one env builder, so they can never
+sign in differently. The token outranks the interactive login in the CLI's
+auth precedence. Your day-to-day session can expire without touching the
+pipeline. When the token ages out, rotate it the same way; the failure message
+names the exact command. Without a stored token, the healer falls back to
+whatever interactive session exists. That is the setup that broke twice in
+five weeks.
 
 ## Operations
 
@@ -155,31 +162,10 @@ ls logs/heal-*.json                         # full agent transcript envelopes
 ./uninstall.sh                              # unload the launchd agent
 ```
 
-Onboarding another repo: [`docs/onboarding.md`](docs/onboarding.md) — a
-workflow snippet, a verify script, a config block, and a mandatory fire drill
-(prove the loop heals a deliberately broken selector **and** prove it opens no
-PR when verification fails).
-
-## Experience Gained
-
-- Designed an **autonomous remediation pipeline**: CI failure detection →
-  durable GitHub-issue queue → local LLM repair agent → independent
-  verification gate → reviewed pull request, with attempt budgets, cooldowns,
-  and every degradation announced (no silent failure modes).
-- Ran **headless LLM agents (Claude Code) under macOS launchd**: keychain
-  OAuth in a non-interactive session, TCC-safe working directories,
-  PATH/version-manager reconstruction (fnm) in a minimal daemon environment,
-  process-group timeouts for browser-spawning children.
-- Used **GitHub as the state machine** — labeled issues as a work queue,
-  hidden marker comments as an attempt ledger, `Fixes #n` linkage and
-  success-run auto-close as loop termination — so the system survives machine
-  wipes and stays human-inspectable.
-- Applied **fail-closed gate design**: the supervisor re-verifies outcomes
-  itself (never trusting agent claims), asserts data authenticity over exit
-  codes, and mechanically rejects out-of-scope diffs.
-- Bounded **prompt-injection blast radius** for an agent that ingests
-  untrusted web content: credential-free tool allowlists,
-  supervisor-owned publishing, scope-checked diffs, human review by default.
+To onboard another repo, read [`docs/onboarding.md`](docs/onboarding.md). You
+need a workflow snippet, a verify script, a config block, and a mandatory fire
+drill. The drill proves the loop heals a deliberately broken selector, **and**
+proves it opens no PR when verification fails.
 
 ## Roadmap
 
@@ -188,5 +174,18 @@ PR when verification fails).
   [macbook-pro-tracker](https://github.com/Ali0600/macbook-pro-tracker)
   (Kleinanzeigen deals).
 - Per-repo model escalation (retry a failed heal on a stronger model).
-- A `selfheal report` subcommand summarizing heal history from the marker
+- A `selfheal report` subcommand that summarizes heal history from the marker
   ledger.
+
+## Experience Gained
+
+- Built a self-healing pipeline for 3 repos: CI failure → issue queue → local LLM
+  agent → independent verify gate → reviewed PR, with budgets and cooldowns.
+- Ran headless Claude Code agents under launchd every 30 min: keychain OAuth
+  with no terminal, TCC-safe dirs, fnm on a daemon PATH, process-group timeouts.
+- Made GitHub the state machine: issues as the queue, marker comments as the
+  attempt ledger (3 healer-side errors cost none) and `Fixes #n` auto-close.
+- Designed a fail-closed gate: the supervisor reruns verify itself and publishes
+  only on exit 0, checks real data over exit codes, rejects out-of-scope diffs.
+- Bounded prompt-injection blast radius with 3 boundaries: credential-free tool
+  allowlists, supervisor-owned publishing, scope-checked diffs, human review.
