@@ -176,16 +176,3 @@ proves it opens no PR when verification fails.
 - Per-repo model escalation (retry a failed heal on a stronger model).
 - A `selfheal report` subcommand that summarizes heal history from the marker
   ledger.
-
-## Experience Gained
-
-- Built a self-healing pipeline for 3 repos: CI failure → issue queue → local LLM
-  agent → independent verify gate → reviewed PR, with budgets and cooldowns.
-- Ran headless Claude Code agents under launchd every 30 min: keychain OAuth
-  with no terminal, TCC-safe dirs, fnm on a daemon PATH, process-group timeouts.
-- Made GitHub the state machine: issues as the queue, marker comments as the
-  attempt ledger (3 healer-side errors cost none) and `Fixes #n` auto-close.
-- Designed a fail-closed gate: the supervisor reruns verify itself and publishes
-  only on exit 0, checks real data over exit codes, rejects out-of-scope diffs.
-- Bounded prompt-injection blast radius with 3 boundaries: credential-free tool
-  allowlists, supervisor-owned publishing, scope-checked diffs, human review.
