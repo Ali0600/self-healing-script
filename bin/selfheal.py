@@ -87,6 +87,10 @@ ACTIONS_APP_LOGIN = "app/github-actions"
 TRUSTED_RUN_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
 FAILED_RUN_SCAN_LIMIT = 10
 
+# How many open PRs heal_pr_open reads (gh's own default is 30). A full page means the
+# healer's PR may be past it, so a full page is refused rather than read as "none open".
+OPEN_PR_SCAN_LIMIT = 200
+
 # A verify_env value shorter than this is not redacted: replacing every "de" or "1" in a
 # comment would mangle it without protecting anything worth protecting.
 REDACT_MIN_LEN = 4
@@ -285,13 +289,66 @@ def claude_bin(cfg: Dict[str, Any]) -> str:
 
 
 def open_failure_issues(repo: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Open failure issues, oldest first, each carrying its whole comment thread.
+
+    An issue whose thread could not be read in full carries "thread_problem" instead, and
+    check_eligibility refuses it (see thread_problem).
+    """
     issues = gh_json([
         "issue", "list", "--repo", repo["slug"],
         "--label", repo.get("failure_label", "scrape-failure"),
         "--state", "open",
-        "--json", "number,title,body,author,createdAt,comments",
+        "--json", "number,title,body,author,createdAt",
     ])
-    return sorted(issues or [], key=lambda i: i["createdAt"])
+    issues = sorted(issues or [], key=lambda i: i["createdAt"])
+    for issue in issues:
+        comments, problem = fetch_issue_comments(repo, issue["number"])
+        issue["comments"] = comments
+        if problem:
+            issue["thread_problem"] = problem
+    return issues
+
+
+def fetch_issue_comments(repo: Dict[str, Any],
+                         number: int) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """(every comment on the issue in thread order, None), or ([], why) if it can't be read.
+
+    `gh issue list --json comments` stops at an issue's first 100 comments, which would hide
+    every newer ledger marker; `gh issue view` pages through the whole thread. The comment
+    count GitHub reports for the issue is read first and checked: a thread read short of it is
+    refused, never used. (A comment posted between the two reads only makes the thread longer.)
+    """
+    slug = repo["slug"]
+    try:
+        meta = gh_json(["api", f"repos/{slug}/issues/{int(number)}"])
+        view = gh_json(["issue", "view", str(int(number)), "--repo", slug,
+                        "--json", "comments"])
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        return [], f"could not read the comment thread: {str(exc)[:200]}"
+    total = meta.get("comments") if isinstance(meta, dict) else None
+    comments = view.get("comments") if isinstance(view, dict) else None
+    if isinstance(total, bool) or not isinstance(total, int) or not isinstance(comments, list):
+        return [], "GitHub returned the comment thread in an unexpected shape"
+    if len(comments) < total:
+        return [], f"read only {len(comments)} of the issue's {total} comments"
+    return comments, None
+
+
+def thread_problem(issue: Dict[str, Any]) -> Optional[str]:
+    """Why this issue's comments can't serve as the attempt ledger, or None when they can.
+
+    The ledger counts only trusted comments, so a thread read short, or comments missing the
+    association the trust test reads, would silently drop the healer's own markers: the
+    attempt count, the cooldown and EXHAUSTED would all reset. Such an issue is refused.
+    """
+    if issue.get("thread_problem"):
+        return str(issue["thread_problem"])
+    comments = issue.get("comments") or []
+    missing = sum(1 for c in comments if not isinstance(c.get("authorAssociation"), str))
+    if missing:
+        return (f"{missing} of {len(comments)} comments carry no authorAssociation, so the "
+                f"healer's own markers cannot be told apart")
+    return None
 
 
 def is_trusted_comment(comment: Dict[str, Any]) -> bool:
@@ -337,13 +394,25 @@ def parse_markers(issue: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def heal_pr_open(repo: Dict[str, Any], issue_number: int) -> Optional[str]:
+    """URL of the healer's own open fix PR for this issue, or None.
+
+    Only a PR whose head branch lives in this repository counts: a fork's branch can carry any
+    name, but only someone with push access here can create a `self-heal/...` branch in it.
+    """
     prs = gh_json([
         "pr", "list", "--repo", repo["slug"], "--state", "open",
-        "--json", "headRefName,url",
-    ])
+        "--limit", str(OPEN_PR_SCAN_LIMIT),
+        "--json", "headRefName,url,isCrossRepository",
+    ]) or []
+    if len(prs) >= OPEN_PR_SCAN_LIMIT:
+        raise RuntimeError(
+            f"{repo['slug']} has {OPEN_PR_SCAN_LIMIT}+ open PRs; cannot tell whether a fix PR "
+            f"for issue #{issue_number} is already open"
+        )
     prefix = f"self-heal/issue-{issue_number}-"
-    for pr in prs or []:
-        if pr["headRefName"].startswith(prefix):
+    for pr in prs:
+        if pr.get("isCrossRepository") is False and \
+                str(pr.get("headRefName") or "").startswith(prefix):
             return pr["url"]
     return None
 
@@ -395,15 +464,27 @@ def marker_blob(attempt: int, verdict: str, pr_url: Optional[str] = None) -> str
 
 
 class Eligibility:
-    def __init__(self, ok: bool, reason: str, attempts: int = 0):
+    def __init__(self, ok: bool, reason: str, attempts: int = 0, alert: bool = False):
         self.ok = ok
         self.reason = reason
         self.attempts = attempts
+        # True when the issue was refused because the healer could not read it safely: the
+        # poller reports that to the user, unlike an ordinary "not yet" such as a cooldown.
+        self.alert = alert
 
 
 def check_eligibility(repo: Dict[str, Any], issue: Dict[str, Any], force: bool,
                       announce: bool = True) -> Eligibility:
     """announce=False for read-only callers (status) — never posts comments."""
+    number = issue["number"]
+    # Before anything else, --force included: force overrides the budget, and an unreadable
+    # ledger means the budget itself is unknown.
+    problem = thread_problem(issue)
+    if problem:
+        log.error("%s#%s: refusing to heal, its comment thread is unreliable: %s",
+                  repo["name"], number, problem)
+        return Eligibility(False, f"comment thread unreliable: {problem}", 0, alert=True)
+
     markers = parse_markers(issue)
     # An attempt is a run that actually LOOKED at the repo. A run whose own machinery broke
     # (see NEVER_EVALUATED) produced no evidence about fixability, so counting it would retire
@@ -416,7 +497,6 @@ def check_eligibility(repo: Dict[str, Any], issue: Dict[str, Any], force: bool,
     # this issue every tick until someone noticed. Its own, looser budget stops the thrash and
     # — crucially — escalates with a different sentence, naming the healer instead of the repo.
     max_blocked = int(repo.get("max_blocked_runs", 2 * max_attempts))
-    number = issue["number"]
 
     pr_url = heal_pr_open(repo, number)
     if pr_url:
@@ -533,15 +613,18 @@ def gather_context(repo: Dict[str, Any], issue: Dict[str, Any], clone: Path) -> 
     """Collect failure evidence: issue text, failed-run log tail, artifacts.
 
     Only text from trusted authors and runs of the repo's own code reach the agent; see
-    trusted_comments, issue_body_trusted and select_failed_run.
+    trusted_comments, issue_body_trusted (title and body) and select_failed_run.
     """
     comments = [
         c.get("body") or "" for c in trusted_comments(issue)
         if not MARKER_RE.search(c.get("body") or "")
     ]
+    # The title is the author's text just as the body is, so one test gates both.
     if issue_body_trusted(repo, issue):
+        issue_title = issue.get("title") or ""
         issue_context = issue.get("body") or "(no body)"
     else:
+        issue_title = "(title omitted: untrusted author)"
         issue_context = ("(issue body omitted: the issue was not opened by the repo's failure "
                          "workflow or its owner, so its author is not trusted)")
     if comments:
@@ -570,7 +653,7 @@ def gather_context(repo: Dict[str, Any], issue: Dict[str, Any], clone: Path) -> 
         artifacts.append(f"`{path.name}`:\n```json\n{path.read_text()[:6000]}\n```")
     artifacts_text = "\n\n".join(artifacts) if artifacts else "(none)"
 
-    return {"issue_context": issue_context, "run_log": run_log,
+    return {"issue_title": issue_title, "issue_context": issue_context, "run_log": run_log,
             "run_url": run_url, "artifacts": artifacts_text}
 
 
@@ -603,7 +686,7 @@ def render_prompt(repo: Dict[str, Any], issue: Dict[str, Any], ctx: Dict[str, st
         "{{PURPOSE}}": repo.get("purpose", ""),
         "{{REPO_NOTES}}": repo.get("repo_notes", ""),
         "{{ISSUE_NUMBER}}": str(issue["number"]),
-        "{{ISSUE_TITLE}}": issue.get("title", ""),
+        "{{ISSUE_TITLE}}": ctx["issue_title"],  # trust-gated in gather_context
         "{{ISSUE_CONTEXT}}": ctx["issue_context"][:4000],
         "{{RUN_LOG_TAIL}}": ctx["run_log"][:12000],
         "{{ARTIFACTS}}": ctx["artifacts"][:20000],
@@ -713,12 +796,33 @@ def run_agent(repo: Dict[str, Any], cfg: Dict[str, Any], prompt: str, clone: Pat
     return matches[-1], result_text
 
 
+def head_is_origin(repo: Dict[str, Any], clone: Path) -> bool:
+    """Is the clone's HEAD still exactly origin/<default_branch>, where prepare_clone put it?
+
+    If not, commits were made inside the clone. `git status` and the staged diff cannot see
+    them, but `git push` would send them, so both the scope check and publish_fix refuse.
+    Fails closed: a ref that cannot be resolved counts as moved.
+    """
+    def rev(ref: str) -> Optional[str]:
+        proc = run_cmd(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                       cwd=clone, timeout=60)
+        return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+    head = rev("HEAD")
+    return head is not None and head == rev(f"refs/remotes/origin/{repo['default_branch']}")
+
+
 def classify_changes(repo: Dict[str, Any], clone: Path) -> Tuple[List[str], List[str]]:
-    """Split working-tree changes into (candidates, violations) — ignores ignore_globs."""
+    """Split working-tree changes into (candidates, violations) — ignores ignore_globs.
+
+    Commits made in the clone are a violation on their own (see head_is_origin).
+    """
     proc = run_cmd(["git", "status", "--porcelain"], cwd=clone, timeout=60)
     ignore = list(repo.get("ignore_globs", [])) + [".selfheal/*", "HEAL_REPORT.md"]
     allowed = repo["allowed_change_globs"]
     candidates, violations = [], []
+    if not head_is_origin(repo, clone):
+        violations.append(f"(commits made in the clone, off origin/{repo['default_branch']})")
     for line in proc.stdout.splitlines():
         path = line[3:].strip().strip('"')
         if " -> " in path:
@@ -767,18 +871,23 @@ def summary_line(heal_report: str, issue_number: int) -> str:
 
 
 def staged_verify_env_keys(repo: Dict[str, Any], clone: Path) -> List[str]:
-    """verify_env keys whose value appears on any added line of the staged diff.
+    """verify_env keys whose value appears on any added line of what would be published.
 
-    Header lines are scanned too (a value in a new file's name is published just the same).
+    The diff runs from origin/<default_branch> to the index, the whole range a push of the
+    next commit would send. Renames are off, so a renamed file shows as an added file whose
+    `+++ b/<path>` line carries its new name (a value in a file name is published just the
+    same); paths are printed unescaped so a non-ASCII value in one still matches.
     Fails closed: if the diff cannot be read, nothing is published.
     """
     values = _redactable_values(repo)
     if not values:
         return []
-    proc = run_cmd(["git", "diff", "--cached", "--text", "--no-color", "--no-ext-diff",
-                    "--unified=0"], cwd=clone, timeout=60)
+    base = f"refs/remotes/origin/{repo['default_branch']}"
+    proc = run_cmd(["git", "-c", "core.quotePath=false", "diff", "--cached", "--no-renames",
+                    "--text", "--no-color", "--no-ext-diff", "--unified=0", base, "--"],
+                   cwd=clone, timeout=60)
     if proc.returncode != 0:
-        raise RuntimeError(f"git diff --cached failed: {tail(proc.stderr, 5)}")
+        raise RuntimeError(f"git diff --cached {base} failed: {tail(proc.stderr, 5)}")
     added = [line for line in proc.stdout.splitlines() if line.startswith("+")]
     return sorted({key for value, key in values.items() if any(value in l for l in added)})
 
@@ -806,6 +915,13 @@ def publish_fix(repo: Dict[str, Any], issue: Dict[str, Any], clone: Path, attemp
         if proc.returncode != 0:
             raise RuntimeError(f"{' '.join(cmd[:3])} failed: {tail(proc.stderr, 15)}")
 
+    # The push sends HEAD's history, so HEAD must hold nothing beyond origin's: then the
+    # scanned diff below is exactly what is published.
+    if not head_is_origin(repo, clone):
+        raise RuntimeError(
+            f"the clone's HEAD is not origin/{repo['default_branch']} (commits were made in "
+            f"the clone); refusing to commit or push"
+        )
     run_step(["git", "checkout", "-B", branch])
     run_step(["git", "add", "--"] + candidates)
     leaked = staged_verify_env_keys(repo, clone)
@@ -1016,7 +1132,7 @@ def preflight(cfg: Dict[str, Any]) -> None:
         log.info("claude auth OK — marker refreshed")
 
 
-def announce_failure(error: str) -> None:
+def announce_failure(error: str, label: str = "selfheal poll failed") -> None:
     """Log every failed tick; notify only when the failure is NEW or has gone stale.
 
     A poller that fails identically every 30 minutes would otherwise fire 48 identical
@@ -1042,7 +1158,7 @@ def announce_failure(error: str) -> None:
                  FAILURE_RENOTIFY_H)
         return
 
-    notify(signature if auth_is_expired(signature) else f"selfheal poll failed: {signature}")
+    notify(signature if auth_is_expired(signature) else f"{label}: {signature}")
     try:
         STATE_DIR.mkdir(exist_ok=True)
         LAST_FAILURE_PATH.write_text(
@@ -1109,6 +1225,19 @@ def cmd_set_token(clear: bool) -> int:
     return 0
 
 
+def end_tick(alerts: List[str]) -> None:
+    """Close a tick that did not crash.
+
+    A tick that refused an issue it could not read safely (Eligibility.alert) is not healthy:
+    it is announced, and its failure record is kept so the same refusal every 30 minutes
+    notifies once, not every tick. Only a tick with no alerts clears the record.
+    """
+    if alerts:
+        announce_failure("; ".join(alerts), label="selfheal skipped")
+    else:
+        LAST_FAILURE_PATH.unlink(missing_ok=True)  # healthy tick: the next fault is news
+
+
 def cmd_poll(force: bool = False) -> int:
     STATE_DIR.mkdir(exist_ok=True)
     lock_file = open(LOCK_PATH, "w")
@@ -1120,6 +1249,7 @@ def cmd_poll(force: bool = False) -> int:
     try:
         cfg = load_config()
         preflight(cfg)
+        alerts: List[str] = []
         for repo in cfg["repos"]:
             issues = open_failure_issues(repo)
             if not issues:
@@ -1130,12 +1260,14 @@ def cmd_poll(force: bool = False) -> int:
                 elig = check_eligibility(repo, issue, force)
                 if not elig.ok:
                     log.info("%s#%s: skip — %s", repo["name"], issue["number"], elig.reason)
+                    if elig.alert:
+                        alerts.append(f"{repo['name']}#{issue['number']} {elig.reason}")
                     continue
                 heal_issue(repo, cfg, issue, elig.attempts + 1)
-                LAST_FAILURE_PATH.unlink(missing_ok=True)  # healthy tick: next fault is news
+                end_tick(alerts)
                 return 0  # at most one heal per tick
         log.info("tick complete — nothing to heal")
-        LAST_FAILURE_PATH.unlink(missing_ok=True)
+        end_tick(alerts)
         return 0
     except Exception as exc:  # noqa: BLE001 — top-level: announce, never die silently
         log.exception("poll tick failed")

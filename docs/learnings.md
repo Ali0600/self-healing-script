@@ -167,3 +167,22 @@ failed runs are taken only from the default branch's own events.
 **Takeaway:** when an LLM or a state machine reads text from a shared
 surface, filter by the platform's identity field in code first; the prompt's
 warning is a second layer, never the gate.
+
+## A list command's page is not the whole list
+
+One-line explanation: CLI list commands quietly return one page: `gh issue
+list --json comments` gives each issue's first 100 comments only, and `gh pr
+list` returns 30 PRs unless `--limit` says more. Nothing in the output says
+anything was left out.
+
+**Why it came up:** the attempt ledger lives in issue comments. A review
+measured a 231-comment public issue: `gh issue list` returned 100 of its
+comments, `gh issue view` all 231. Every marker past comment 100 would have
+been invisible, resetting the attempt budget and the cooldown. The healer now
+reads each thread with `gh issue view`, checks the count against the issue's
+own `comments` total, and refuses (and reports) an issue it read short; the
+PR scan passes `--limit` and refuses a full page.
+
+**Takeaway:** when a decision depends on "all of X", read X with a call that
+pages, compare against an independent total, and treat a short or full page as
+unknown, not as "there is no more".

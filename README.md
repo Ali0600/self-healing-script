@@ -59,6 +59,9 @@ It does at most **one heal per tick**:
    budget is spent, or the cooldown has not passed. State lives in hidden
    `<!-- self-heal {...} -->` marker comments **on the issue itself**. GitHub
    is the durable state machine. You can wipe the Mac without losing history.
+   The whole thread is read, not just the first page of comments. An issue
+   whose thread cannot be read in full, or whose comments come back without
+   GitHub's author association, is refused and reported, never guessed at.
 
    Some runs break in their *own* machinery (`AGENT_ERROR`, `SETUP_FAILED`,
    `CONTEXT_FAILED`). Those never looked at the target, so they spend no
@@ -80,7 +83,7 @@ It does at most **one heal per tick**:
 6. **Gate** — the orchestrator does not trust the agent. It re-runs the verify
    script itself. It diffs the working tree against `allowed_change_globs`.
    Any out-of-scope edit — including anything under `.github/` — throws away
-   the whole heal.
+   the whole heal, and so does any commit made inside the clone.
 7. **Publish** — create branch `self-heal/issue-<n>-a<k>`, commit, push, and
    open a PR with the heal report and verification output (`Fixes #n`).
    Merging deploys the fix and closes the issue. The next green scheduled
@@ -109,16 +112,20 @@ sooner or later:
   code, from what GitHub reports, not by asking the agent to be careful. A
   comment reaches the agent, and a `<!-- self-heal -->` ledger marker counts,
   only if GitHub's `authorAssociation` for it is `OWNER`, `MEMBER` or
-  `COLLABORATOR`. The issue body is read only when the issue was opened by
-  the repo's own failure workflow or by its owner. Run logs and artifacts
+  `COLLABORATOR`. The issue title and body are read only when the issue was
+  opened by the repo's own failure workflow or by its owner. An open
+  `self-heal/...` PR counts as the healer's own only when its branch lives in
+  the repo itself, not in a fork. Run logs and artifacts
   come only from failed runs on the default branch started by `push`,
   `schedule` or `workflow_dispatch`. Text the healer quotes in its own
   comments (agent output, error messages) has HTML comments defused, so it
   can never pass as a ledger marker;
 - **personal values stay off GitHub**. Every issue comment, PR title, PR
   body and commit message the healer writes goes through one redaction step
-  that replaces each `verify_env` value with `[redacted:KEY]`. A fix whose
-  diff would add such a value is refused before it is committed;
+  that replaces each `verify_env` value with `[redacted:KEY]`, before any
+  text is cut to length. A fix is refused before it is committed if the
+  diff from `origin/<default branch>` (the whole range a push would send,
+  file names included) would add such a value;
 - the agent's allowlist has **no `gh`, no `git commit/push`**. The
   deterministic orchestrator does the publishing, so page content can never
   reach repo credentials;
