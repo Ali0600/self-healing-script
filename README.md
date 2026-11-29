@@ -68,9 +68,10 @@ It does at most **one heal per tick**:
    human was needed — on a repo whose bug was already fixed.
 3. **Prepare** — use a dedicated clone under `work/` (never my working
    checkouts). Hard-reset it to `origin/main`. Run the repo's `setup_cmds`.
-4. **Gather evidence** — the issue thread, the `--log-failed` tail of the
-   failing run, and failure artifacts (for example clothing's
-   `stage`/`expectedCount`/`htmlSnippet`).
+4. **Gather evidence** — the issue thread (trusted authors only; see the
+   security model), the `--log-failed` tail of the newest failed run of the
+   repo's own default-branch code, and failure artifacts (for example
+   clothing's `stage`/`expectedCount`/`htmlSnippet`).
 5. **Heal** — run headless `claude -p` with a rendered prompt and a **scoped
    tool allowlist**. A wall-clock limit ends it (`SIGTERM`→`SIGKILL` on the
    process group). The agent's loop: reproduce with the verify script *first*,
@@ -104,6 +105,20 @@ Scraped web content flows into an LLM's context. So the design assumes someone
 will try prompt injection (hiding instructions for the agent inside a web page)
 sooner or later:
 
+- **only trusted authors steer it**. Who wrote a piece of text is decided in
+  code, from what GitHub reports, not by asking the agent to be careful. A
+  comment reaches the agent, and a `<!-- self-heal -->` ledger marker counts,
+  only if GitHub's `authorAssociation` for it is `OWNER`, `MEMBER` or
+  `COLLABORATOR`. The issue body is read only when the issue was opened by
+  the repo's own failure workflow or by its owner. Run logs and artifacts
+  come only from failed runs on the default branch started by `push`,
+  `schedule` or `workflow_dispatch`. Text the healer quotes in its own
+  comments (agent output, error messages) has HTML comments defused, so it
+  can never pass as a ledger marker;
+- **personal values stay off GitHub**. Every issue comment, PR title, PR
+  body and commit message the healer writes goes through one redaction step
+  that replaces each `verify_env` value with `[redacted:KEY]`. A fix whose
+  diff would add such a value is refused before it is committed;
 - the agent's allowlist has **no `gh`, no `git commit/push`**. The
   deterministic orchestrator does the publishing, so page content can never
   reach repo credentials;
@@ -156,7 +171,7 @@ five weeks.
 python3 bin/selfheal.py status              # open issues, attempts, pending PRs
 python3 bin/selfheal.py heal --repo NAME    # heal now (--force ignores cooldown)
 python3 bin/selfheal.py doctor --fast       # skip the live verify runs
-python3 -m unittest discover -s tests       # eligibility/auth-TTL guards (stdlib only)
+python3 -m unittest discover -s tests       # eligibility, auth-TTL, trust and redaction guards (stdlib only)
 tail -f logs/selfheal.log                   # poller log (rotated)
 ls logs/heal-*.json                         # full agent transcript envelopes
 ./uninstall.sh                              # unload the launchd agent

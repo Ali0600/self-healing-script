@@ -21,12 +21,16 @@ def _issue(*verdicts, age_h: int = 48, number: int = 1):
 
     Old on purpose: a recent marker trips the cooldown branch first, which would make every
     case below read "not eligible" for a reason that has nothing to do with what is under test.
+
+    authorAssociation "OWNER" is what GitHub reports for the healer's own markers (posted under
+    the owner's gh login); markers from untrusted authors are ignored, see test_trust.py.
     """
     ts = (selfheal.now_utc() - dt.timedelta(hours=age_h)).isoformat()
     return {
         "number": number,
         "comments": [
-            {"body": f'<!-- self-heal {{"v": 1, "attempt": {i + 1}, '
+            {"authorAssociation": "OWNER",
+             "body": f'<!-- self-heal {{"v": 1, "attempt": {i + 1}, '
                      f'"ts": "{ts}", "verdict": "{v}"}} -->'}
             for i, v in enumerate(verdicts)
         ],

@@ -70,6 +70,27 @@ _UNSET = "\x00unset"
 MARKER_RE = re.compile(r"<!--\s*self-heal\s+(\{.*?\})\s*-->", re.S)
 VERDICT_RE = re.compile(r"^VERDICT:\s*(FIXED|CANNOT_REPRODUCE|SITE_DOWN|GAVE_UP)\s*$", re.M)
 
+# Issue threads on a public repo are writable by anyone with a GitHub account, so who wrote a
+# comment decides whether the healer reads it at all. The test is GitHub's own
+# `authorAssociation` for the comment, which the commenter cannot set; a login string is not
+# an identity (any workflow token posts as "github-actions", for one). The healer's own ledger
+# markers are posted under the owner's gh login, so they pass this filter.
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+# The issue body is read only when the issue was opened by the repo's own failure workflow or
+# by the repo owner. `gh issue list` reports no association for the issue author, so this one
+# is the author object as gh reports it for a workflow-opened issue.
+ACTIONS_APP_LOGIN = "app/github-actions"
+
+# Failed runs the healer will read logs and artifacts from: only events that run the
+# repository's own code on its default branch. Runs started by pull requests are excluded.
+TRUSTED_RUN_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
+FAILED_RUN_SCAN_LIMIT = 10
+
+# A verify_env value shorter than this is not redacted: replacing every "de" or "1" in a
+# comment would mangle it without protecting anything worth protecting.
+REDACT_MIN_LEN = 4
+
 # Verdicts the agent may declare, plus orchestrator-assigned failure verdicts.
 FAILURE_HINTS = {
     "SETUP_FAILED": "installing the repo's dependencies failed",
@@ -190,6 +211,48 @@ def tail(text: str, lines: int) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
+def _redactable_values(repo: Dict[str, Any]) -> Dict[str, str]:
+    """{value: key} for every verify_env value worth redacting.
+
+    Values are exported to the verify script as str(val) (see render_verify), so a number in
+    config.json leaks in exactly the same text as a string would; booleans are skipped.
+    """
+    found: Dict[str, str] = {}
+    for key, val in (repo.get("verify_env") or {}).items():
+        if isinstance(val, bool) or not isinstance(val, (str, int, float)):
+            continue
+        text = str(val)
+        if len(text) >= REDACT_MIN_LEN:
+            found.setdefault(text, str(key))
+    return found
+
+
+def redact(repo: Dict[str, Any], text: str) -> str:
+    """Replace every configured verify_env value in `text` with "[redacted:KEY]".
+
+    Applied to everything the healer publishes (issue comments, PR title and body, commit
+    message): verify output and agent text can echo the personal values the verify script is
+    run with. Run it BEFORE any truncation, so a cut can never leave part of a value behind.
+    One regex pass, longest value first, so a value containing another is replaced whole;
+    existing placeholders match first and pass through, so applying it twice is harmless.
+    """
+    values = _redactable_values(repo)
+    if not values or not text:
+        return text
+    # Only the exact placeholders this function writes pass through; any other bracketed
+    # text is scanned like the rest.
+    placeholders = sorted({f"[redacted:{key}]" for key in values.values()}, key=len, reverse=True)
+    alternatives = [re.escape(p) for p in placeholders]
+    alternatives += [re.escape(v) for v in sorted(values, key=len, reverse=True)]
+    pattern = re.compile("|".join(alternatives))
+
+    def _sub(match: "re.Match[str]") -> str:
+        hit = match.group(0)
+        return f"[redacted:{values[hit]}]" if hit in values else hit
+
+    return pattern.sub(_sub, text)
+
+
 # ------------------------------------------------------------------- config
 
 
@@ -226,15 +289,46 @@ def open_failure_issues(repo: Dict[str, Any]) -> List[Dict[str, Any]]:
         "issue", "list", "--repo", repo["slug"],
         "--label", repo.get("failure_label", "scrape-failure"),
         "--state", "open",
-        "--json", "number,title,body,createdAt,comments",
+        "--json", "number,title,body,author,createdAt,comments",
     ])
     return sorted(issues or [], key=lambda i: i["createdAt"])
 
 
+def is_trusted_comment(comment: Dict[str, Any]) -> bool:
+    """True only when GitHub says the commenter is the owner, an org member or a collaborator.
+
+    A missing or non-string association is untrusted: the safe branch is to ignore the text.
+    """
+    association = comment.get("authorAssociation")
+    return isinstance(association, str) and association.upper() in TRUSTED_ASSOCIATIONS
+
+
+def trusted_comments(issue: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The issue's comments the healer may read, in thread order.
+
+    The single gate for comment text: both the attempt ledger (parse_markers) and the agent's
+    context (gather_context) read comments only through this.
+    """
+    return [c for c in issue.get("comments") or [] if is_trusted_comment(c)]
+
+
+def issue_body_trusted(repo: Dict[str, Any], issue: Dict[str, Any]) -> bool:
+    """Was the issue opened by the repo's own workflow (the Actions app) or by its owner?"""
+    author = issue.get("author") or {}
+    login = author.get("login")
+    if not isinstance(login, str) or not login:
+        return False
+    if author.get("is_bot") is True and login == ACTIONS_APP_LOGIN:
+        return True
+    owner = repo["slug"].split("/", 1)[0]
+    return author.get("is_bot") is not True and login.lower() == owner.lower()
+
+
 def parse_markers(issue: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Ledger markers from trusted comments only; anyone else's marker is ignored."""
     markers = []
-    for comment in issue.get("comments", []):
-        for blob in MARKER_RE.findall(comment.get("body", "")):
+    for comment in trusted_comments(issue):
+        for blob in MARKER_RE.findall(comment.get("body") or ""):
             try:
                 markers.append(json.loads(blob))
             except json.JSONDecodeError:
@@ -254,9 +348,35 @@ def heal_pr_open(repo: Dict[str, Any], issue_number: int) -> Optional[str]:
     return None
 
 
+def quote_untrusted(repo: Dict[str, Any], text: str, limit: int) -> str:
+    """Make diagnostic text (agent output, verify output, error messages) safe to post.
+
+    The healer posts under the owner's login, so its comments pass the trust filter: any
+    `<!--` in quoted text is defused, or a ledger marker inside it would count as the
+    healer's own. Redaction runs before the cut, so the cut cannot leave part of a value.
+    """
+    return redact(repo, text).replace("<!--", "&lt;!--")[:limit]
+
+
+def redact_comment(repo: Dict[str, Any], body: str) -> str:
+    """Redact a comment body, leaving the healer's ledger markers byte-for-byte intact.
+
+    A marker holds only what marker_blob wrote (attempt, timestamp, verdict, PR URL); a
+    redaction inside it would corrupt the ledger the next tick parses. Quoted text has its
+    markers defused by quote_untrusted, so every live marker here is the healer's own.
+    """
+    parts, last = [], 0
+    for match in MARKER_RE.finditer(body):
+        parts.append(redact(repo, body[last:match.start()]))
+        parts.append(match.group(0))
+        last = match.end()
+    parts.append(redact(repo, body[last:]))
+    return "".join(parts)
+
+
 def post_issue_comment(repo: Dict[str, Any], issue_number: int, body: str) -> None:
     comment_file = STATE_DIR / "comment.md"
-    comment_file.write_text(body, encoding="utf-8")
+    comment_file.write_text(redact_comment(repo, body), encoding="utf-8")
     proc = gh([
         "issue", "comment", str(issue_number), "--repo", repo["slug"],
         "--body-file", str(comment_file),
@@ -379,23 +499,59 @@ def run_setup(repo: Dict[str, Any], clone: Path) -> None:
             )
 
 
+def select_failed_run(repo: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The newest failed run of the repo's workflow that ran its own default-branch code.
+
+    Asks GitHub for the default branch's recent failures, then re-checks branch and event on
+    every row: the server-side filter narrows the query, the client-side check is the gate.
+    Returns None when no run qualifies (the caller then reports "no failed run found").
+    """
+    branch = repo["default_branch"]
+    runs = gh_json([
+        "run", "list", "--repo", repo["slug"], "--workflow", repo["workflow_file"],
+        "--status", "failure", "--branch", branch,
+        "--limit", str(FAILED_RUN_SCAN_LIMIT),
+        "--json", "databaseId,url,createdAt,event,headBranch",
+    ])
+    eligible = []
+    for r in runs or []:
+        if r.get("event") not in TRUSTED_RUN_EVENTS or r.get("headBranch") != branch:
+            continue
+        if not r.get("databaseId") or not r.get("url"):
+            continue
+        try:
+            created = parse_iso(r["createdAt"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue  # an undatable row cannot be proven newest; skip it, never guess
+        eligible.append((created, r))
+    if not eligible:
+        return None
+    return max(eligible, key=lambda pair: pair[0])[1]
+
+
 def gather_context(repo: Dict[str, Any], issue: Dict[str, Any], clone: Path) -> Dict[str, str]:
-    """Collect failure evidence: issue text, failed-run log tail, artifacts."""
+    """Collect failure evidence: issue text, failed-run log tail, artifacts.
+
+    Only text from trusted authors and runs of the repo's own code reach the agent; see
+    trusted_comments, issue_body_trusted and select_failed_run.
+    """
     comments = [
-        c["body"] for c in issue.get("comments", []) if not MARKER_RE.search(c.get("body", ""))
+        c.get("body") or "" for c in trusted_comments(issue)
+        if not MARKER_RE.search(c.get("body") or "")
     ]
-    issue_context = issue.get("body") or "(no body)"
+    if issue_body_trusted(repo, issue):
+        issue_context = issue.get("body") or "(no body)"
+    else:
+        issue_context = ("(issue body omitted: the issue was not opened by the repo's failure "
+                         "workflow or its owner, so its author is not trusted)")
     if comments:
         issue_context += "\n\nRecent comments:\n" + "\n---\n".join(comments[-3:])
 
     run_log, run_url = "(no failed run found)", ""
     try:
-        runs = gh_json([
-            "run", "list", "--repo", repo["slug"], "--workflow", repo["workflow_file"],
-            "--status", "failure", "--limit", "1", "--json", "databaseId,url,createdAt",
-        ])
-        if runs:
-            run_id, run_url = str(runs[0]["databaseId"]), runs[0]["url"]
+        run = select_failed_run(repo)
+        if run:
+            run_id, run_url = str(run["databaseId"]), run["url"]
             proc = gh(["run", "view", run_id, "--repo", repo["slug"], "--log-failed"],
                       timeout=180)
             if proc.returncode == 0 and proc.stdout.strip():
@@ -594,10 +750,11 @@ def independent_verify(repo: Dict[str, Any], clone: Path) -> Tuple[bool, str]:
     return proc.returncode == 0, output
 
 
-def read_heal_report(clone: Path) -> str:
+def read_heal_report(repo: Dict[str, Any], clone: Path) -> str:
+    """The agent's report, redacted before it is cut to length (it is published)."""
     report = clone / "HEAL_REPORT.md"
     if report.exists():
-        return report.read_text(encoding="utf-8")[:4000]
+        return redact(repo, report.read_text(encoding="utf-8"))[:4000]
     return ""
 
 
@@ -609,39 +766,70 @@ def summary_line(heal_report: str, issue_number: int) -> str:
     return f"automated extraction fix for issue #{issue_number}"
 
 
+def staged_verify_env_keys(repo: Dict[str, Any], clone: Path) -> List[str]:
+    """verify_env keys whose value appears on any added line of the staged diff.
+
+    Header lines are scanned too (a value in a new file's name is published just the same).
+    Fails closed: if the diff cannot be read, nothing is published.
+    """
+    values = _redactable_values(repo)
+    if not values:
+        return []
+    proc = run_cmd(["git", "diff", "--cached", "--text", "--no-color", "--no-ext-diff",
+                    "--unified=0"], cwd=clone, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git diff --cached failed: {tail(proc.stderr, 5)}")
+    added = [line for line in proc.stdout.splitlines() if line.startswith("+")]
+    return sorted({key for value, key in values.items() if any(value in l for l in added)})
+
+
 def publish_fix(repo: Dict[str, Any], issue: Dict[str, Any], clone: Path, attempt: int,
                 candidates: List[str], heal_report: str, verify_output: str,
                 run_url: str) -> str:
-    """Branch, commit (authored as the user, no co-author trailer), push, open PR."""
+    """Branch, commit (authored as the user, no co-author trailer), push, open PR.
+
+    Everything published here passes through redact(): the commit message, PR title and PR
+    body. The pushed diff itself cannot be redacted without changing the fix, so a diff that
+    adds a configured verify_env value is refused before anything is committed.
+    """
     number = issue["number"]
     branch = f"self-heal/issue-{number}-a{attempt}"
+    heal_report = redact(repo, heal_report)
+    # From the redacted report: summary_line cuts at 72 chars and must not cut a value.
     summary = summary_line(heal_report, number)
+    subject = redact(repo, f"{repo.get('commit_prefix', 'fix')}: {summary}")
+    commit_body = redact(repo, "Automated self-heal for the failed scheduled scrape.\n\n"
+                               f"Fixes #{number}")
 
-    steps = [
-        ["git", "checkout", "-B", branch],
-        ["git", "add", "--"] + candidates,
-        ["git", "commit", "-m", f"{repo.get('commit_prefix', 'fix')}: {summary}",
-         "-m", f"Automated self-heal for the failed scheduled scrape.\n\nFixes #{number}"],
-        ["git", "push", "-u", "origin", branch, "--force-with-lease"],
-    ]
-    for cmd in steps:
+    def run_step(cmd: List[str]) -> None:
         proc = run_cmd(cmd, cwd=clone, timeout=300)
         if proc.returncode != 0:
             raise RuntimeError(f"{' '.join(cmd[:3])} failed: {tail(proc.stderr, 15)}")
 
-    pr_body = (
+    run_step(["git", "checkout", "-B", branch])
+    run_step(["git", "add", "--"] + candidates)
+    leaked = staged_verify_env_keys(repo, clone)
+    if leaked:
+        raise RuntimeError(
+            f"the staged fix adds the configured verify_env value of {', '.join(leaked)}; "
+            f"refusing to commit or push it"
+        )
+    run_step(["git", "commit", "-m", subject, "-m", commit_body])
+    run_step(["git", "push", "-u", "origin", branch, "--force-with-lease"])
+
+    pr_body = redact(repo, (
         f"Automated fix from the [self-healing pipeline]"
         f"(https://github.com/Ali0600/self-healing-script) — review the diff "
         f"before merging.\n\n"
         f"### Heal report\n\n{heal_report or '(agent wrote no report)'}\n\n"
         f"### Independent verification (orchestrator re-run)\n\n```\n{verify_output}\n```\n\n"
         f"Failed run: {run_url or '(unknown)'}\n\nFixes #{number}\n"
-    )
+    ))
     body_file = clone / ".selfheal" / "pr-body.md"
     body_file.write_text(pr_body, encoding="utf-8")
     proc = gh([
         "pr", "create", "--repo", repo["slug"], "--base", repo["default_branch"],
-        "--head", branch, "--title", f"self-heal: {summary}",
+        "--head", branch, "--title", redact(repo, f"self-heal: {summary}"),
         "--body-file", str(body_file),
     ], timeout=120)
     if proc.returncode != 0:
@@ -679,8 +867,8 @@ def heal_issue(repo: Dict[str, Any], cfg: Dict[str, Any], issue: Dict[str, Any],
         prompt = render_prompt(repo, issue, ctx, clone)
 
         verdict, agent_text = run_agent(repo, cfg, prompt, clone, tag)
-        heal_report = read_heal_report(clone) if clone else ""
-        detail = heal_report or agent_text[-1500:]
+        heal_report = read_heal_report(repo, clone) if clone else ""
+        detail = heal_report or redact(repo, agent_text)[-1500:]
 
         if verdict == "FIXED":
             candidates, violations = classify_changes(repo, clone)
@@ -722,7 +910,7 @@ def heal_issue(repo: Dict[str, Any], cfg: Dict[str, Any], issue: Dict[str, Any],
         # Not "attempt N finished without a fix" — nothing was attempted. Saying otherwise is
         # what made the 2026-08-09 comments read as a verdict on the repo.
         hint = FAILURE_HINTS.get(verdict, "unexpected failure")
-        excerpt = detail.strip()[:2500] or "(no diagnostic output)"
+        excerpt = quote_untrusted(repo, detail.strip(), 2500) or "(no diagnostic output)"
         comment = (
             f"🩺 Self-heal **could not run** (`{verdict}`: {hint}).\n\n"
             f"This is the healer's own machinery, not a finding about this repo, so it does "
@@ -740,7 +928,7 @@ def heal_issue(repo: Dict[str, Any], cfg: Dict[str, Any], issue: Dict[str, Any],
             if attempt < max_attempts
             else "That was the last automatic attempt — a human needs to take over."
         )
-        excerpt = detail.strip()[:2500] or "(no diagnostic output)"
+        excerpt = quote_untrusted(repo, detail.strip(), 2500) or "(no diagnostic output)"
         comment = (
             f"🤖 Self-heal attempt {attempt}/{max_attempts} finished **without a fix** "
             f"(`{verdict}`: {hint}). {retry}\n\n"

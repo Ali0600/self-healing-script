@@ -26,7 +26,9 @@ The contract:
   expect, not "the process exited 0" (watch out for sample-data fallbacks and
   stale committed snapshots — assert freshness/authenticity structurally)
 - personal values (postal codes, tokens) come from env vars, injected at heal
-  time from the gitignored `config.json` (`verify_env`)
+  time from the gitignored `config.json` (`verify_env`); the healer replaces
+  each of those values (4+ characters) with `[redacted:KEY]` in everything it
+  posts to GitHub; still, don't echo them in the script's output
 - no secrets and no personal values inside the committed script
 
 Both the healing agent (to iterate) and the orchestrator (as the authoritative
